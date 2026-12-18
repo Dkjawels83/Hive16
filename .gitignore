@@ -1,6 +1,4 @@
 # Environment variables and secrets
-.env
-.env.*
 
 # Allow an example configuration file
 !.env.example
