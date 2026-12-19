@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = Field(default=30, gt=0)
     refresh_token_expire_days: int = Field(default=30, gt=0)
 
+    # Existing registered account with permission to view all registered users.
+    superadmin_email: str | None = None
+
     # Frontend URLs allowed to call the backend
     cors_origins: list[str] = ["http://localhost:5173"]
 
