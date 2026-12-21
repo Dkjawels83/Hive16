@@ -1,6 +1,6 @@
 import uuid
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -10,8 +10,10 @@ from app.schemas.group import GroupCreate, GroupResponse, GroupUpdate
 from app.schemas.member import (
     GuestMemberCreate,
     MemberCreate,
+    MemberCandidate,
     MemberResponse,
     MemberRoleUpdate,
+    MemberVisibilityUpdate,
     MemberDatesUpdate,
 )
 from app.services.group_service import (
@@ -24,6 +26,8 @@ from app.services.member_service import (
     add_member,
     end_membership,
     list_members,
+    list_available_users,
+    set_past_guest_visibility,
     update_member_role,
     add_guest_member,
     update_member_dates,
@@ -77,6 +81,19 @@ def get_group(group_id: uuid.UUID, db: Session = Depends(get_db),
     return get_user_group(db, group_id=group_id, user_id=current_user.id)
 
 
+@router.get("/{group_id}/available-users", response_model=list[MemberCandidate])
+def available_users(
+    group_id: uuid.UUID,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Show registered accounts the group owner/admin can add."""
+    return list_available_users(db, group_id=group_id, actor_id=current_user.id,
+                                limit=limit, offset=offset)
+
+
 @router.post(
     "/{group_id}/members",
     response_model=MemberResponse,
@@ -112,6 +129,19 @@ def list_group_members(
         group_id=group_id,
         actor_id=current_user.id,
     )
+
+
+@router.patch("/{group_id}/members/{member_id}/visibility", response_model=MemberResponse)
+def change_past_guest_visibility(
+    group_id: uuid.UUID,
+    member_id: uuid.UUID,
+    visibility: MemberVisibilityUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Hide or restore a past guest on the People screen."""
+    return set_past_guest_visibility(db, group_id=group_id, member_id=member_id,
+                                     actor_id=current_user.id, is_hidden=visibility.is_hidden)
 
 
 @router.patch(

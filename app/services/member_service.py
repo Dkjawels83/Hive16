@@ -1,9 +1,10 @@
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -57,8 +58,79 @@ def _member_response(
         role=member.role,
         joined_date=member.joined_date,
         left_date=member.left_date,
+        is_hidden=member.is_hidden,
         created_at=member.created_at,
     )
+
+
+def _include_member_in_selected_expenses(
+    db: Session,
+    *,
+    group_id: uuid.UUID,
+    member: GroupMember,
+    expense_ids: list[uuid.UUID],
+) -> None:
+    """Atomically add a new member to selected open simple expenses.
+
+    Call only while holding the group row lock, in the membership transaction.
+    """
+    if not expense_ids:
+        return
+
+    from app.calculators.person_day import MembershipPeriod, calculate_person_day_split
+    from app.models.expense import Expense
+    from app.models.expense_contribution import ExpenseContribution
+    from app.models.expense_item import ExpenseItem
+    from app.models.expense_split import ExpenseSplit
+    from app.models.settlement import Settlement
+    from app.models.settlement_expense import SettlementExpense
+
+    for expense_id in sorted(expense_ids):
+        expense = db.scalar(select(Expense).where(Expense.id == expense_id, Expense.group_id == group_id))
+        if expense is None:
+            raise HTTPException(status_code=404, detail="A selected expense was not found in this group")
+        closed = db.scalar(select(SettlementExpense.id).join(
+            Settlement, Settlement.id == SettlementExpense.settlement_id,
+        ).where(SettlementExpense.expense_id == expense.id, Settlement.status == "closed").limit(1))
+        if closed is not None:
+            raise HTTPException(status_code=409, detail="A selected expense is already completed")
+        items = list(db.scalars(select(ExpenseItem).where(ExpenseItem.expense_id == expense.id)).all())
+        contributions = list(db.scalars(select(ExpenseContribution).where(
+            ExpenseContribution.expense_id == expense.id,
+        )).all())
+        if (len(items) != 1 or not contributions or items[0].split_method != "person_day"
+                or items[0].period_start is None or items[0].period_end is None):
+            raise HTTPException(status_code=400, detail="Only open simple expenses can be selected here; edit older expenses separately")
+        item = items[0]
+        if item.total_amount != expense.total_amount or sum((c.amount for c in contributions), Decimal("0")) != expense.total_amount:
+            raise HTTPException(status_code=409, detail="A selected expense has inconsistent payment totals")
+        if member.joined_date > item.period_end or (member.left_date is not None and member.left_date < item.period_start):
+            raise HTTPException(status_code=400, detail="The person's stay dates must overlap each selected expense")
+        current_splits = list(db.scalars(select(ExpenseSplit).where(ExpenseSplit.expense_item_id == item.id)).all())
+        if not current_splits:
+            raise HTTPException(status_code=409, detail="A selected expense has no existing participants")
+        if sum((split.amount for split in current_splits), Decimal("0")) != item.total_amount:
+            raise HTTPException(status_code=409, detail="A selected expense has inconsistent shares")
+        split_ids = [split.member_id for split in current_splits]
+        participants = list(db.scalars(select(GroupMember).where(
+            GroupMember.group_id == group_id, GroupMember.id.in_(split_ids),
+        )).all())
+        if len(participants) != len(split_ids):
+            raise HTTPException(status_code=409, detail="A selected expense has invalid participants")
+        if member.user_id is not None and any(p.user_id == member.user_id for p in participants):
+            raise HTTPException(status_code=409, detail="This account already participates in a selected expense")
+        participants.append(member)
+        periods = [MembershipPeriod(member_id=p.id, joined_date=p.joined_date, left_date=p.left_date) for p in participants]
+        try:
+            shares = calculate_person_day_split(item.total_amount, item.period_start, item.period_end, periods)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        db.execute(delete(ExpenseSplit).where(ExpenseSplit.expense_item_id == item.id))
+        db.add_all([ExpenseSplit(expense_item_id=item.id, member_id=mid, amount=amount)
+                    for mid, amount in shares.items()])
+        expense.updated_at = datetime.now(timezone.utc)
+        db.flush()
+
 
 def add_member(
     db: Session,
@@ -112,9 +184,12 @@ def add_member(
                 detail="Only the owner can add an admin",
             )
 
-        user = db.scalar(
-            select(User).where(User.email == member_data.email)
-        )
+        user_query = select(User)
+        if member_data.user_id is not None:
+            user_query = user_query.where(User.id == member_data.user_id)
+        else:
+            user_query = user_query.where(User.email == member_data.email)
+        user = db.scalar(user_query)
 
         if user is None or not user.is_active:
             raise HTTPException(
@@ -151,6 +226,8 @@ def add_member(
         db.add(member)
         db.flush()
         db.refresh(member)
+        _include_member_in_selected_expenses(db, group_id=group_id, member=member,
+                                             expense_ids=member_data.expense_ids)
 
         result = _member_response(member, user)
 
@@ -177,6 +254,32 @@ def add_member(
     except Exception:
         db.rollback()
         raise
+
+
+
+def list_available_users(
+    db: Session,
+    *,
+    group_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    limit: int,
+    offset: int,
+) -> list[User]:
+    """List active accounts not already in this group, for its owner/admin."""
+    actor = _get_current_membership(db, group_id=group_id, user_id=actor_id, today=_today())
+    if actor is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
+    if actor.role not in ("owner", "admin"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only an owner or admin can add members")
+
+    already_member = select(GroupMember.id).where(
+        GroupMember.group_id == group_id,
+        GroupMember.user_id == User.id,
+        GroupMember.left_date.is_(None),
+    ).exists()
+    statement = (select(User).where(User.is_active.is_(True), ~already_member)
+                 .order_by(User.name.asc(), User.id.asc()).offset(offset).limit(limit))
+    return list(db.scalars(statement).all())
 
 
 def list_members(
@@ -212,6 +315,40 @@ def list_members(
         _member_response(member, user)
         for member, user in db.execute(statement).all()
     ]
+
+
+def set_past_guest_visibility(
+    db: Session,
+    *,
+    group_id: uuid.UUID,
+    member_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    is_hidden: bool,
+) -> MemberResponse:
+    """Hide/restore a past guest in People without deleting financial records."""
+    try:
+        group = db.scalar(select(Group).where(Group.id == group_id).with_for_update())
+        actor = _get_current_membership(db, group_id=group_id, user_id=actor_id, today=_today())
+        if group is None or actor is None:
+            raise HTTPException(status_code=404, detail="Group not found")
+        if actor.role not in ("owner", "admin"):
+            raise HTTPException(status_code=403, detail="Only an owner or admin can hide past guests")
+        member = db.scalar(select(GroupMember).where(
+            GroupMember.id == member_id, GroupMember.group_id == group_id,
+        ))
+        if member is None:
+            raise HTTPException(status_code=404, detail="Member not found")
+        if member.user_id is not None or member.left_date is None:
+            raise HTTPException(status_code=400, detail="Only a past guest can be hidden or restored")
+        member.is_hidden = is_hidden
+        db.flush()
+        result = _member_response(member, None)
+        db.commit()
+        return result
+    except Exception:
+        db.rollback()
+        raise
+
 
 def update_member_role(
     db: Session,
@@ -450,6 +587,8 @@ def add_guest_member(
         db.add(member)
         db.flush()
         db.refresh(member)
+        _include_member_in_selected_expenses(db, group_id=group_id, member=member,
+                                             expense_ids=guest_data.expense_ids)
 
         result = _member_response(member, None)
 
@@ -510,6 +649,9 @@ def update_member_dates(db: Session, *, group_id: uuid.UUID, member_id: uuid.UUI
                 raise HTTPException(status_code=409, detail="Membership dates overlap another period")
         member.joined_date = dates.joined_date
         member.left_date = dates.left_date
+        # A guest reactivated by a date correction must become visible again.
+        if dates.left_date is None:
+            member.is_hidden = False
         db.flush()
         user = db.get(User, member.user_id) if member.user_id is not None else None
         result = _member_response(member, user)
