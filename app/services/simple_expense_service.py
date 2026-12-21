@@ -96,6 +96,8 @@ def update_contributions(db: Session, group_id: uuid.UUID, expense_id: uuid.UUID
         expense = db.scalar(select(Expense).where(Expense.group_id == group_id, Expense.id == expense_id))
         if not expense:
             raise HTTPException(status_code=404, detail='Expense not found')
+        if actor.role not in ('owner', 'admin') and expense.created_by_user_id != user_id:
+            raise HTTPException(status_code=403, detail='Only its creator or a group admin can update this expense')
         if db.scalar(select(SettlementExpense.id).join(Settlement, Settlement.id == SettlementExpense.settlement_id)
                      .where(SettlementExpense.expense_id == expense_id, Settlement.status == 'closed').limit(1)):
             raise HTTPException(status_code=409, detail='A completed expense cannot be changed')
@@ -108,8 +110,6 @@ def update_contributions(db: Session, group_id: uuid.UUID, expense_id: uuid.UUID
             raise HTTPException(status_code=409, detail='This expense cannot be edited with the simple editor')
         item = items[0]
         has_details = data.member_ids is not None
-        if has_details and actor.role not in ('owner', 'admin'):
-            raise HTTPException(status_code=403, detail='Only an owner or admin can change dates or participants')
         if has_details and data.period_end > today:
             raise HTTPException(status_code=400, detail='Expense date cannot be in the future')
         period_start = data.period_start if has_details else item.period_start

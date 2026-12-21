@@ -91,6 +91,10 @@ def create_group_expense(
                 detail="Group not found",
             )
 
+        # Ordinary members may record only money they themselves paid.
+        if actor_membership.role not in ("owner", "admin") and expense_data.paid_by_member_id != actor_membership.id:
+            raise HTTPException(status_code=403, detail="You can only record expenses paid by yourself")
+
         existing_expense = None
         if expense_id is not None:
             existing_expense = db.scalar(select(Expense).where(
@@ -98,10 +102,12 @@ def create_group_expense(
             ))
             if existing_expense is None:
                 raise HTTPException(status_code=404, detail="Expense not found")
-            if db.scalar(select(ExpenseContribution.id).where(ExpenseContribution.expense_id == expense_id).limit(1)) is not None:
-                raise HTTPException(status_code=409, detail="Use the contribution editor for this expense")
             if existing_expense.created_by_user_id != user_id and actor_membership.role not in ("owner", "admin"):
                 raise HTTPException(status_code=403, detail="Only its creator or a group admin can update this expense")
+            if actor_membership.role not in ("owner", "admin") and existing_expense.paid_by_member_id != actor_membership.id:
+                raise HTTPException(status_code=403, detail="Only a group admin can edit an expense paid by another person")
+            if db.scalar(select(ExpenseContribution.id).where(ExpenseContribution.expense_id == expense_id).limit(1)) is not None:
+                raise HTTPException(status_code=409, detail="Use the contribution editor for this expense")
             completed = db.scalar(select(SettlementExpense.id).join(
                 Settlement, Settlement.id == SettlementExpense.settlement_id
             ).where(SettlementExpense.expense_id == expense_id, Settlement.status == "closed").limit(1))
