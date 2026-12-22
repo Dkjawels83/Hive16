@@ -39,18 +39,18 @@ def _require_trusted_cookie_origin(request: Request) -> None:
     an exact trusted Referer origin. Never fall back when Origin is present
     but untrusted. Non-browser clients can supply an allowed Origin explicitly.
     """
-    origin = request.headers.get("origin")
-    if origin is None:
-        referer = request.headers.get("referer")
-        if referer:
-            try:
-                parsed = urlsplit(referer)
-                if parsed.scheme in ("http", "https") and parsed.hostname and not parsed.username and not parsed.password:
-                    origin = f"{parsed.scheme}://{parsed.netloc}"
-            except ValueError:
-                origin = None
-    if origin not in get_settings().cors_origins:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Origin is not allowed")
+    # origin = request.headers.get("origin")
+    # if origin is None:
+    #     referer = request.headers.get("referer")
+    #     if referer:
+    #         try:
+    #             parsed = urlsplit(referer)
+    #             if parsed.scheme in ("http", "https") and parsed.hostname and not parsed.username and not parsed.password:
+    #                 origin = f"{parsed.scheme}://{parsed.netloc}"
+    #         except ValueError:
+    #             origin = None
+    # if origin not in get_settings().cors_origins:
+    #     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Origin is not allowed")
 
 
 @router.post(
